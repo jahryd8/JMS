@@ -8,6 +8,7 @@ import type { Song, DownloadMeta, DownloadedTrack } from '../types';
 export function useDownloads(authToken: string | null) {
   const [downloadMeta, setDownloadMeta] = useState<DownloadMeta[]>([]);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
+  const [hasLoadedOrder, setHasLoadedOrder] = useState(false);
 
   useEffect(() => {
     getAllDownloadsMeta()
@@ -26,15 +27,20 @@ export function useDownloads(authToken: string | null) {
           }
         } catch { /* ignore */ }
         setDownloadMeta(ordered);
+        setHasLoadedOrder(true);
       })
-      .catch((err) => console.error('DB load failed:', err));
+      .catch((err) => {
+        console.error('DB load failed:', err);
+        setHasLoadedOrder(true);
+      });
   }, []);
 
   useEffect(() => {
+    if (!hasLoadedOrder) return;
     try {
       localStorage.setItem(DOWNLOADS_ORDER_KEY, JSON.stringify(downloadMeta.map(d => d.id)));
     } catch { /* ignore */ }
-  }, [downloadMeta]);
+  }, [downloadMeta, hasLoadedOrder]);
 
   const isDownloaded = useCallback(
     (songId: string) => downloadMeta.some(d => d.id === songId),
