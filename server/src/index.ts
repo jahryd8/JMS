@@ -5,6 +5,8 @@ import jwt from 'jsonwebtoken';
 import streamRouter from './routes/stream';
 import libraryRouter from './routes/library';
 import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
+import crypto from 'crypto';
 
 dotenv.config();
 
@@ -13,30 +15,39 @@ const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'jms_super_secret_key_2026';
 
 // ============================================================
-// Trust the first proxy hop (Render, Railway, Fly, etc.)
-// Required so express-rate-limit can read the real client IP
-// from X-Forwarded-For instead of rejecting every request.
+// Trust the first proxy hop
 // ============================================================
 app.set('trust proxy', 1);
 
+// ============================================================
+// Security headers
+// ============================================================
+app.use(helmet());
+
+// ============================================================
+// CORS
+// ============================================================
 app.use(cors({
   origin: [
-    'http://localhost:5173',   // Vite dev server
-    'http://localhost:4173',   // Vite preview server
-    'https://jms-ten-theta.vercel.app',   // no trailing slash
-    /\.vercel\.app$/,                      // preview deploys
+    'http://localhost:5173',
+    'http://localhost:4173',
+    'https://jms-ten-theta.vercel.app',
+    /\.vercel\.app$/,
   ],
   methods: ['GET', 'POST'],
   allowedHeaders: ['Content-Type', 'Authorization'],
 }));
-app.use(express.json());
 
 // ============================================================
-// Pre-authorized accounts (invited users only)
+// Body parser with explicit limit
+// ============================================================
+app.use(express.json({ limit: '1mb' }));
+
+// ============================================================
+// Pre-authorized accounts
 // ============================================================
 const ALLOWED_USERS: { [key: string]: string } = {
   jahry8: process.env.AUTH_PASS_JAHRY8 || '',
-
   domiii: process.env.AUTH_PASS_DOMIII || '',
   natalia: process.env.AUTH_PASS_NATALIA || '',
   becks: process.env.AUTH_PASS_BECKS || '',
@@ -45,7 +56,6 @@ const ALLOWED_USERS: { [key: string]: string } = {
   mom: process.env.AUTH_PASS_MOM || '',
   ari: process.env.AUTH_PASS_ARI || '',
   ellie: process.env.AUTH_PASS_ELLIE || '',
-
   user1: process.env.AUTH_PASS_USER1 || '',
   user2: process.env.AUTH_PASS_USER2 || '',
   user3: process.env.AUTH_PASS_USER3 || '',
@@ -58,9 +68,19 @@ const ALLOWED_USERS: { [key: string]: string } = {
   user10: process.env.AUTH_PASS_USER10 || '',
 };
 
-// Only these users get the 'admin' role
 const ADMIN_USERS = new Set(['jahry8']);
 
+// ============================================================
+// Constant-time string comparison
+// ============================================================
+function safeCompare(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+
+// ============================================================
+// Auth middleware
+// ============================================================
 export const authenticateToken = (
   req: express.Request,
   res: express.Response,
@@ -83,7 +103,7 @@ export const authenticateToken = (
 };
 
 // ============================================================
-// Auth Routes
+// Login rate limiter
 // ============================================================
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -93,6 +113,9 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// ============================================================
+// Auth Routes
+// ============================================================
 app.post('/api/auth/login', loginLimiter, (req, res) => {
   const { username, password } = req.body;
 
@@ -107,11 +130,10 @@ app.post('/api/auth/login', loginLimiter, (req, res) => {
     return res.status(401).json({ error: 'Invalid credentials or unauthorized user.' });
   }
 
-  const matches =
-    validPassword.length === password.length &&
-    [...validPassword].every((c, i) => c === password[i]);
+  const matches = safeCompare(validPassword, password);
 
   if (!matches) {
+    console.warn(`Failed login attempt for user: ${normalizedUser} from IP: ${req.ip}`);
     return res.status(401).json({ error: 'Invalid credentials or unauthorized user.' });
   }
 
@@ -140,7 +162,7 @@ app.use('/api/stream', authenticateToken, streamRouter);
 app.use('/api/library', authenticateToken, libraryRouter);
 
 // ============================================================
-// Health Check
+// Health Check (for manual checks)
 // ============================================================
 app.get('/api/health', (req, res) => {
   res.json({
@@ -149,6 +171,31 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// ============================================================
+// Lightweight Ping (for cron-job.org keep-alive)
+// ============================================================
+app.get('/api/ping', (req, res) => {
+  res.json({ p: 1 });
+});
+
+// ============================================================
+// 404 Handler
+// ============================================================
+app.use((req, res) => {
+  res.status(404).json({ error: 'Route not found' });
+});
+
+// ============================================================
+// Global Error Handler
+// ============================================================
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+// ============================================================
+// Start Server
+// ============================================================
 app.listen(PORT, () => {
   console.log(`🎵 JMS Backend server running on http://localhost:${PORT}\n`);
 });
