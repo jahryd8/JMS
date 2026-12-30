@@ -3,14 +3,14 @@ import { PrismaClient } from '@prisma/client';
 
 const router = Router();
 const prisma = new PrismaClient();
-const R2_PUBLIC_URL = process.env.R2_PUBLIC_URL || '';
 
-// GET /api/library/songs
+// GET /api/library/songs?page=1&limit=20&search=...
 router.get('/songs', async (req: Request, res: Response) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    const limit = Math.max(1, parseInt(req.query.limit as string) || 20);
-    const searchQuery = ((req.query.search as string) || '').toLowerCase().trim();
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.max(1, parseInt(req.query.limit as string, 10) || 20);
+    const rawSearch = (req.query.search ?? req.query.q ?? '') as string;
+    const searchQuery = rawSearch.toLowerCase().trim();
 
     const whereCondition = searchQuery
       ? {
@@ -39,9 +39,9 @@ router.get('/songs', async (req: Request, res: Response) => {
       artist: song.artist,
       album: song.album || 'Unknown Album',
       duration: song.duration || 0,
-      // Cover served through the same stream proxy (protected)
+      // Cover served through the stream route (protected)
       coverPath: song.coverKey ? `/api/stream/cover/${song.id}` : undefined,
-      // Audio served through the stream proxy so auth works
+      // Audio served through the stream route so auth works
       audioUrl: `/api/stream/${song.id}`,
     }));
 

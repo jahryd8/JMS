@@ -1,8 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import {
-  Menu, Music, Search, Sun, Moon, WifiOff, X,
-  Disc, Heart, HardDriveDownload,
-} from 'lucide-react';
+import { Menu, Music, Search, Sun, Moon, WifiOff, X, Shuffle } from 'lucide-react';
 
 import LoginScreen from './components/LoginScreen';
 import SidebarNav from './components/SidebarNav';
@@ -10,22 +7,27 @@ import DiscoverGrid from './components/DiscoverGrid';
 import TrackList from './components/TrackList';
 import MiniPlayer from './components/MiniPlayer';
 import MobileFullPlayer from './components/MobileFullPlayer';
+import MobileBottomNav from './components/MobileBottomNav';
+import CreatePlaylistModal from './components/CreatePlaylistModal';
 
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { useDownloads } from './hooks/useDownloads';
 import { useMediaSession } from './hooks/useMediaSession';
+import { useLibrary } from './hooks/useLibrary';
+import { usePlaylists } from './hooks/usePlaylists';
 
 import {
-  API_BASE, GENERIC_COVERS, ITEMS_PER_BATCH,
-  THEME_KEY, LAST_PLAYED_KEY, RESUME_PLAYBACK_KEY, LAST_PLAYED_VERSION,
+  API_BASE,
+  GENERIC_COVERS,
+  ITEMS_PER_BATCH,
+  THEME_KEY,
+  LAST_PLAYED_KEY,
+  RESUME_PLAYBACK_KEY,
+  LAST_PLAYED_VERSION,
 } from './constants';
 import { getCoverUrl as buildCoverUrl } from './lib/urls';
-import type { Song, Playlist } from './types';
-
-const DEFAULT_PLAYLISTS: Playlist[] = [
-  { id: 'pl-fav', name: 'Favourites', songIds: [], isSystem: true },
-  { id: 'pl-vibe', name: 'Chill Vibes', songIds: [] }
-];
+import { getDailyPicks } from './lib/dailyPicks';
+import type { Song } from './types';
 
 export default function App() {
   // Auth
@@ -40,13 +42,8 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [showWakingMessage, setShowWakingMessage] = useState(false);
 
-  // UI
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'light') return false;
-    if (saved === 'dark') return true;
-    return true;
-  });
+  // UI & navigation
+  const [darkMode, setDarkMode] = useState<boolean>(() => localStorage.getItem(THEME_KEY) !== 'light');
   const [resumePlayback, setResumePlayback] = useState<boolean>(
     () => localStorage.getItem(RESUME_PLAYBACK_KEY) === 'true'
   );
@@ -59,19 +56,10 @@ export default function App() {
   const [visibleCount, setVisibleCount] = useState(ITEMS_PER_BATCH);
   const [reorderMode, setReorderMode] = useState(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const [isLoading, setIsLoading] = useState(false);
-
-  // Playlists
-  const [playlists, setPlaylists] = useState<Playlist[]>(() => {
-    const saved = localStorage.getItem('jms_playlists');
-    return saved ? JSON.parse(saved) : DEFAULT_PLAYLISTS;
-  });
-  const [newPlaylistName, setNewPlaylistName] = useState('');
-  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [openDropdownSongId, setOpenDropdownSongId] = useState<string | null>(null);
   const [hasRestoredLastTrack, setHasRestoredLastTrack] = useState(false);
 
-  // Hooks
+  // Core hooks
   const downloads = useDownloads(authToken);
   const player = useAudioPlayer({
     authToken,
@@ -79,6 +67,28 @@ export default function App() {
     getCachedBlob: downloads.getCachedBlob,
     isDownloaded: downloads.isDownloaded,
   });
+
+  const handleLogout = useCallback(() => {
+    if (player.audioRef.current) player.audioRef.current.pause();
+    player.setIsPlaying(false);
+    setAuthToken(null);
+    setUser(null);
+    player.setAllSongs([]);
+    player.setPlaybackQueue([]);
+    localStorage.removeItem('jms_token');
+    localStorage.removeItem('jms_user');
+  }, [player]);
+
+  const library = useLibrary({
+    authToken,
+    hasRestoredLastTrack,
+    setAllSongs: player.setAllSongs,
+    setPlaybackQueue: player.setPlaybackQueue,
+    setVisibleCount,
+    onUnauthorized: handleLogout,
+  });
+
+  const playlistState = usePlaylists(player.allSongs);
 
   // Theme
   const theme = darkMode
@@ -109,7 +119,7 @@ export default function App() {
         hover: 'hover:bg-indigo-50',
       };
 
-  // Persistence
+  // Persistence & listeners
   useEffect(() => {
     localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -119,10 +129,6 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(RESUME_PLAYBACK_KEY, resumePlayback ? 'true' : 'false');
   }, [resumePlayback]);
-
-  useEffect(() => {
-    localStorage.setItem('jms_playlists', JSON.stringify(playlists));
-  }, [playlists]);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -147,7 +153,15 @@ export default function App() {
     return () => window.removeEventListener('click', close);
   }, [openDropdownSongId]);
 
-  // Auth
+  // Debounced backend search
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void library.searchLibrary(searchQuery);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, library.searchLibrary]);
+
+  // Auth login
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
@@ -172,7 +186,7 @@ export default function App() {
     try {
       let result = await attemptLogin();
       if (result.networkError) {
-        await new Promise(r => setTimeout(r, 5000));
+        await new Promise((r) => setTimeout(r, 5000));
         result = await attemptLogin();
       }
       if (result.ok && result.data) {
@@ -192,99 +206,9 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
-    if (player.audioRef.current) player.audioRef.current.pause();
-    player.setIsPlaying(false);
-    setAuthToken(null);
-    setUser(null);
-    player.setAllSongs([]);
-    player.setPlaybackQueue([]);
-    localStorage.removeItem('jms_token');
-    localStorage.removeItem('jms_user');
-  };
-
-// Library (paginated initial fetch + optional load-more)
-  const [hasMoreSongs, setHasMoreSongs] = useState(true);
-  const [libraryPage, setLibraryPage] = useState(1);
-
-  const fetchLibrary = async (page = 1, append = false) => {
-    if (!authToken) return;
-    if (!navigator.onLine) {
-      console.log('[Library] Offline — skipping fetch');
-      setIsLoading(false);
-      return;
-    }
-    if (!append) setIsLoading(true);
-
-    const tryFetch = async (): Promise<Response | null> => {
-      try {
-        return await fetch(
-          `${API_BASE}/api/library/songs?page=${page}&limit=${ITEMS_PER_BATCH}`,
-          { headers: { Authorization: `Bearer ${authToken}` } }
-        );
-      } catch {
-        return null;
-      }
-    };
-
-    try {
-      let response = await tryFetch();
-      if (!response) {
-        await new Promise((r) => setTimeout(r, 5000));
-        response = await tryFetch();
-      }
-      if (!response) return;
-
-      if (response.ok) {
-        const data = await response.json();
-        const incomingSongs: Song[] = data.songs || [];
-
-        if (append) {
-          player.setAllSongs((prev) => {
-            const seen = new Set(prev.map((s) => s.id));
-            return [...prev, ...incomingSongs.filter((s) => !seen.has(s.id))];
-          });
-        } else {
-          player.setAllSongs(incomingSongs);
-          if (!hasRestoredLastTrack) player.setPlaybackQueue(incomingSongs);
-        }
-
-        setLibraryPage(page);
-        // Stop requesting more pages if backend returns fewer than a full batch
-        // (or use data.hasMore / data.total if your API provides it)
-        setHasMoreSongs(
-          typeof data.hasMore === 'boolean'
-            ? data.hasMore
-            : incomingSongs.length === ITEMS_PER_BATCH
-        );
-      } else if (response.status === 401 || response.status === 403) {
-        handleLogout();
-      }
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleLoadMoreLibrary = () => {
-    if (isLoading || !hasMoreSongs) return;
-    setVisibleCount((prev) => prev + ITEMS_PER_BATCH);
-    void fetchLibrary(libraryPage + 1, true);
-  };
-
+  // Restore last-played
   useEffect(() => {
-    if (authToken) {
-      setLibraryPage(1);
-      setHasMoreSongs(true);
-      void fetchLibrary(1, false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authToken]);
-
-  // Restore last-played (unchanged logic; note that if snap.trackId isn't in
-  // page 1 yet, you can either let it fall back or fetch that single song by ID)
-  useEffect(() => {
-    if (hasRestoredLastTrack) return;
-    if (player.allSongs.length === 0) return;
+    if (hasRestoredLastTrack || player.allSongs.length === 0) return;
     const raw = localStorage.getItem(LAST_PLAYED_KEY);
     if (!raw) {
       setHasRestoredLastTrack(true);
@@ -316,13 +240,8 @@ export default function App() {
       player.setPlaybackQueue(finalQueue);
       player.setCurrentTrackIndex(finalIndex);
       const shouldResume = localStorage.getItem(RESUME_PLAYBACK_KEY) === 'true';
-      if (shouldResume) {
-        player.setCurrentTime(snap.time || 0);
-        player.setPendingSeekTime(snap.time || 0);
-      } else {
-        player.setCurrentTime(0);
-        player.setPendingSeekTime(0);
-      }
+      player.setCurrentTime(shouldResume ? snap.time || 0 : 0);
+      player.setPendingSeekTime(shouldResume ? snap.time || 0 : 0);
     } catch {
       /* ignore */
     }
@@ -337,128 +256,83 @@ export default function App() {
       player.setCurrentTime(0);
       player.setPendingSeekTime(0);
       if (player.audioRef.current) {
-        try { player.audioRef.current.currentTime = 0; } catch { /* ignore */ }
+        try {
+          player.audioRef.current.currentTime = 0;
+        } catch {
+          /* ignore */
+        }
       }
     } else {
       try {
         const raw = localStorage.getItem(LAST_PLAYED_KEY);
-        if (!raw) return;
+        if (!raw || !player.currentTrack) return;
         const snap = JSON.parse(raw) as { trackId: string; time: number };
-        if (!snap.trackId || !player.currentTrack) return;
-        if (player.currentTrack.id === snap.trackId && snap.time > 0) {
+        if (snap.trackId === player.currentTrack.id && snap.time > 0) {
           player.setPendingSeekTime(snap.time);
           player.setCurrentTime(snap.time);
           if (player.audioRef.current && player.audioRef.current.readyState >= 1) {
-            try { player.audioRef.current.currentTime = snap.time; } catch { /* ignore */ }
+            try {
+              player.audioRef.current.currentTime = snap.time;
+            } catch {
+              /* ignore */
+            }
           }
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resumePlayback]);
 
-  // Persist last-played (immediate)
+  // Persist last-played
   useEffect(() => {
     if (!player.currentTrack) return;
     try {
-      localStorage.setItem(LAST_PLAYED_KEY, JSON.stringify({
-        v: LAST_PLAYED_VERSION,
-        trackId: player.currentTrack.id,
-        time: 0,
-        queue: player.playbackQueue.map(s => s.id),
-        index: player.currentTrackIndex,
-        savedAt: Date.now(),
-      }));
-    } catch { /* ignore */ }
+      localStorage.setItem(
+        LAST_PLAYED_KEY,
+        JSON.stringify({
+          v: LAST_PLAYED_VERSION,
+          trackId: player.currentTrack.id,
+          time: 0,
+          queue: player.playbackQueue.map((s) => s.id),
+          index: player.currentTrackIndex,
+          savedAt: Date.now(),
+        })
+      );
+    } catch {
+      /* ignore */
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.currentTrack?.id, player.currentTrackIndex]);
 
-  // Persist last-played (debounced)
   useEffect(() => {
     if (!player.currentTrack) return;
     const handler = window.setTimeout(() => {
       try {
-        localStorage.setItem(LAST_PLAYED_KEY, JSON.stringify({
-          v: LAST_PLAYED_VERSION,
-          trackId: player.currentTrack!.id,
-          time: player.currentTime,
-          queue: player.playbackQueue.map(s => s.id),
-          index: player.currentTrackIndex,
-          savedAt: Date.now(),
-        }));
-      } catch { /* ignore */ }
+        localStorage.setItem(
+          LAST_PLAYED_KEY,
+          JSON.stringify({
+            v: LAST_PLAYED_VERSION,
+            trackId: player.currentTrack!.id,
+            time: player.currentTime,
+            queue: player.playbackQueue.map((s) => s.id),
+            index: player.currentTrackIndex,
+            savedAt: Date.now(),
+          })
+        );
+      } catch {
+        /* ignore */
+      }
     }, 5000);
     return () => window.clearTimeout(handler);
   }, [player.currentTrack?.id, player.currentTrackIndex, player.playbackQueue, player.currentTime]);
 
-  // Playlists
-  const createPlaylist = () => {
-    if (!newPlaylistName.trim()) return;
-    const newPl: Playlist = { id: `pl-${Date.now()}`, name: newPlaylistName.trim(), songIds: [] };
-    setPlaylists([...playlists, newPl]);
-    setNewPlaylistName('');
-    setIsCreateModalOpen(false);
-    setActivePlaylistId(newPl.id);
-    setActiveTab('PlaylistView');
-  };
-
-  const deletePlaylist = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setPlaylists(prev => prev.filter(p => p.id !== id));
-    if (activePlaylistId === id) {
-      setActivePlaylistId(null);
-      setActiveTab('Discover');
-    }
-  };
-
-  const toggleSongInPlaylist = (playlistId: string, songId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    setPlaylists(prev => prev.map(pl => {
-      if (pl.id === playlistId) {
-        const exists = pl.songIds.includes(songId);
-        return { ...pl, songIds: exists ? pl.songIds.filter(id => id !== songId) : [...pl.songIds, songId] };
-      }
-      return pl;
-    }));
-  };
-
-  const removeFromActivePlaylist = (songId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!activePlaylistId) return;
-    setPlaylists(prev => prev.map(pl =>
-      pl.id !== activePlaylistId ? pl : { ...pl, songIds: pl.songIds.filter(id => id !== songId) }
-    ));
-    setOpenDropdownSongId(null);
-  };
-
-  const moveTrackInPlaylist = (playlistId: string, songId: string, direction: 'up' | 'down', e: React.MouseEvent) => {
-    e.stopPropagation();
-    setPlaylists(prev => prev.map(pl => {
-      if (pl.id !== playlistId) return pl;
-      const idx = pl.songIds.indexOf(songId);
-      if (idx === -1) return pl;
-      const target = direction === 'up' ? idx - 1 : idx + 1;
-      if (target < 0 || target >= pl.songIds.length) return pl;
-      const updated = [...pl.songIds];
-      const [moved] = updated.splice(idx, 1);
-      updated.splice(target, 0, moved);
-      return { ...pl, songIds: updated };
-    }));
-  };
-
-  const favPlaylist = playlists.find(p => p.id === 'pl-fav');
-  const favoriteIds = useMemo(
-    () => new Set(favPlaylist?.songIds || []),
-    [favPlaylist]
+  const activePlaylist = playlistState.playlists.find((p) => p.id === activePlaylistId);
+  const dailyPicks = useMemo(
+    () => getDailyPicks(player.allSongs, 10, library.dailyDateKey),
+    [player.allSongs, library.dailyDateKey]
   );
-
-  const toggleFavorite = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!favPlaylist) return;
-    toggleSongInPlaylist('pl-fav', id, e);
-  };
-
-  const activePlaylist = playlists.find(p => p.id === activePlaylistId);
 
   const playRandomFromLibrary = (_categoryName: string) => {
     if (player.allSongs.length === 0) return;
@@ -468,38 +342,50 @@ export default function App() {
     player.handlePlayTrack(track, shuffled);
   };
 
-    const getDisplayedSongs = (): Song[] => {
+  const fullFilteredSongs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     let baseList = player.allSongs;
+
     if (activeTab === 'Downloads') {
-      baseList = downloads.downloadMeta.map(d => d.song);
+      baseList = downloads.downloadMeta.map((d) => d.song);
     } else if (activeTab === 'Favourites') {
-      const favIds = favPlaylist?.songIds || [];
-      baseList = player.allSongs.filter(s => favIds.includes(s.id));
+      const favIds = playlistState.favPlaylist?.songIds || [];
+      baseList = player.allSongs.filter((s) => favIds.includes(s.id));
     } else if (activeTab === 'PlaylistView' && activePlaylist) {
       baseList = activePlaylist.songIds
-        .map(id => player.allSongs.find(s => s.id === id))
+        .map((id) => player.allSongs.find((s) => s.id === id))
         .filter((s): s is Song => !!s);
+    } else if (activeTab === 'My Music' && !q) {
+      return dailyPicks;
     }
-    const q = searchQuery.toLowerCase();
+
     if (!q) return baseList;
-    return baseList.filter(s =>
-      s.title.toLowerCase().includes(q) || s.artist.toLowerCase().includes(q)
+    if (activeTab === 'My Music' && library.searchResults !== null) {
+      return library.searchResults;
+    }
+    return baseList.filter(
+      (s) => s.title.toLowerCase().includes(q) || s.artist.toLowerCase().includes(q)
     );
-  };
+  }, [
+    activePlaylist,
+    activeTab,
+    dailyPicks,
+    downloads.downloadMeta,
+    library.searchResults,
+    player.allSongs,
+    playlistState.favPlaylist?.songIds,
+    searchQuery,
+  ]);
 
-  const fullFilteredSongs = getDisplayedSongs();
   const visibleSongs = fullFilteredSongs.slice(0, visibleCount);
-  const getPlaylistRealCount = (pl: Playlist) =>
-    pl.songIds.filter(id => player.allSongs.some(s => s.id === id)).length;
-
   const progressPct = player.duration > 0 ? (player.currentTime / player.duration) * 100 : 0;
 
-  const canReorder: boolean =
+  const canReorder =
     (activeTab === 'Downloads' && !searchQuery) ||
     (activeTab === 'PlaylistView' && !!activePlaylistId && activePlaylistId !== 'pl-fav' && !searchQuery);
-    
+
   const downloadMetaIds = useMemo(
-    () => new Set(downloads.downloadMeta.map(d => d.id)),
+    () => new Set(downloads.downloadMeta.map((d) => d.id)),
     [downloads.downloadMeta]
   );
 
@@ -512,7 +398,6 @@ export default function App() {
     (e.target as HTMLImageElement).src = GENERIC_COVERS[0];
   }, []);
 
-  // Media Session
   useMediaSession({
     currentTrack: player.currentTrack,
     isPlaying: player.isPlaying,
@@ -521,9 +406,10 @@ export default function App() {
     coverUrl: player.currentTrack ? getCover(player.currentTrack) : GENERIC_COVERS[0],
     onPlay: () => {
       if (player.audioRef.current && !player.isPlaying) {
-        player.audioRef.current.play()
+        player.audioRef.current
+          .play()
           .then(() => player.setIsPlaying(true))
-          .catch(err => console.error(err));
+          .catch((err) => console.error(err));
       }
     },
     onPause: () => {
@@ -604,12 +490,18 @@ export default function App() {
           <div className="flex items-center gap-2 sm:gap-3">
             <button
               onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-              className={`md:hidden p-2 rounded-lg ${darkMode ? 'hover:bg-slate-800 text-slate-300' : 'hover:bg-slate-100 text-slate-700'}`}
+              className={`md:hidden p-2 rounded-lg ${
+                darkMode ? 'hover:bg-slate-800 text-slate-300' : 'hover:bg-slate-100 text-slate-700'
+              }`}
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2">
-              <div className={`p-1.5 rounded-lg ${darkMode ? 'bg-blue-600' : 'bg-gradient-to-br from-indigo-500 to-purple-600'}`}>
+              <div
+                className={`p-1.5 rounded-lg ${
+                  darkMode ? 'bg-blue-600' : 'bg-gradient-to-br from-indigo-500 to-purple-600'
+                }`}
+              >
                 <Music className="w-4 h-4 text-white" />
               </div>
               <span className="font-bold text-base sm:text-lg tracking-tight">JMS</span>
@@ -621,7 +513,7 @@ export default function App() {
             </div>
           </div>
 
-          {!showDiscover && (
+          {!showDiscover ? (
             <div className="relative flex-1 max-w-md hidden sm:block">
               <Search className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${theme.textMuted}`} />
               <input
@@ -630,22 +522,30 @@ export default function App() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search songs, artists..."
                 className={`w-full pl-9 pr-4 py-1.5 rounded-full text-xs sm:text-sm outline-none transition-all ${
-                  darkMode ? 'bg-slate-800/80 text-white border border-slate-700 focus:border-blue-500'
-                            : 'bg-white text-slate-800 border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
+                  darkMode
+                    ? 'bg-slate-800/80 text-white border border-slate-700 focus:border-blue-500'
+                    : 'bg-white text-slate-800 border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
                 }`}
               />
             </div>
+          ) : (
+            <div className="flex-1 max-w-md hidden sm:block" />
           )}
-          {showDiscover && <div className="flex-1 max-w-md hidden sm:block" />}
 
           <div className="flex items-center gap-2">
             <button
               onClick={() => setDarkMode(!darkMode)}
-              className={`p-2 rounded-full transition-colors ${darkMode ? 'hover:bg-slate-800 text-amber-400' : 'hover:bg-amber-100 text-amber-600'}`}
+              className={`p-2 rounded-full transition-colors ${
+                darkMode ? 'hover:bg-slate-800 text-amber-400' : 'hover:bg-amber-100 text-amber-600'
+              }`}
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
-            <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold text-white ${darkMode ? 'bg-blue-600' : 'bg-gradient-to-br from-indigo-500 to-purple-600'}`}>
+            <div
+              className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold text-white ${
+                darkMode ? 'bg-blue-600' : 'bg-gradient-to-br from-indigo-500 to-purple-600'
+              }`}
+            >
               {user.username.charAt(0).toUpperCase()}
             </div>
           </div>
@@ -656,7 +556,9 @@ export default function App() {
         <div className="md:hidden fixed inset-0 z-40 animate-[fadeIn_0.2s_ease-out]">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsMobileMenuOpen(false)} />
           <div
-            className={`absolute left-0 top-0 bottom-0 w-72 px-5 pb-5 overflow-y-auto transition-transform ${darkMode ? 'bg-slate-900' : 'bg-white'}`}
+            className={`absolute left-0 top-0 bottom-0 w-72 px-5 pb-5 overflow-y-auto transition-transform ${
+              darkMode ? 'bg-slate-900' : 'bg-white'
+            }`}
             style={{ paddingTop: 'calc(1.25rem + env(safe-area-inset-top))' }}
           >
             <div className="flex items-center justify-between mb-6">
@@ -670,38 +572,77 @@ export default function App() {
               theme={theme}
               activeTab={activeTab}
               activePlaylistId={activePlaylistId}
-              playlists={playlists}
+              playlists={playlistState.playlists}
               downloadsCount={downloads.downloadMeta.length}
               resumePlayback={resumePlayback}
-              onSelectTab={(tab) => { setActiveTab(tab); setActivePlaylistId(null); setIsMobileMenuOpen(false); }}
-              onSelectPlaylist={(id) => { setActivePlaylistId(id); setActiveTab('PlaylistView'); setIsMobileMenuOpen(false); }}
-              onCreatePlaylist={() => { setIsCreateModalOpen(true); setIsMobileMenuOpen(false); }}
-              onDeletePlaylist={deletePlaylist}
-              onToggleResume={() => setResumePlayback(v => !v)}
+              onSelectTab={(tab) => {
+                setActiveTab(tab);
+                setActivePlaylistId(null);
+                setIsMobileMenuOpen(false);
+              }}
+              onSelectPlaylist={(id) => {
+                setActivePlaylistId(id);
+                setActiveTab('PlaylistView');
+                setIsMobileMenuOpen(false);
+              }}
+              onCreatePlaylist={() => {
+                playlistState.setIsCreateModalOpen(true);
+                setIsMobileMenuOpen(false);
+              }}
+              onDeletePlaylist={(id, e) =>
+                playlistState.deletePlaylist(
+                  id,
+                  activePlaylistId,
+                  () => {
+                    setActivePlaylistId(null);
+                    setActiveTab('Discover');
+                  },
+                  e
+                )
+              }
+              onToggleResume={() => setResumePlayback((v) => !v)}
               onLogout={handleLogout}
-              getPlaylistRealCount={getPlaylistRealCount}
+              getPlaylistRealCount={playlistState.getPlaylistRealCount}
             />
           </div>
         </div>
       )}
 
       <div className="max-w-7xl mx-auto flex gap-6 px-3 sm:px-4 py-4 sm:py-6">
-        <aside className={`hidden md:block w-64 shrink-0 p-4 rounded-2xl border h-fit sticky top-24 ${theme.surface} ${theme.border}`}>
+        <aside
+          className={`hidden md:block w-64 shrink-0 p-4 rounded-2xl border h-fit sticky top-24 ${theme.surface} ${theme.border}`}
+        >
           <SidebarNav
             darkMode={darkMode}
             theme={theme}
             activeTab={activeTab}
             activePlaylistId={activePlaylistId}
-            playlists={playlists}
+            playlists={playlistState.playlists}
             downloadsCount={downloads.downloadMeta.length}
             resumePlayback={resumePlayback}
-            onSelectTab={(tab) => { setActiveTab(tab); setActivePlaylistId(null); }}
-            onSelectPlaylist={(id) => { setActivePlaylistId(id); setActiveTab('PlaylistView'); }}
-            onCreatePlaylist={() => setIsCreateModalOpen(true)}
-            onDeletePlaylist={deletePlaylist}
-            onToggleResume={() => setResumePlayback(v => !v)}
+            onSelectTab={(tab) => {
+              setActiveTab(tab);
+              setActivePlaylistId(null);
+            }}
+            onSelectPlaylist={(id) => {
+              setActivePlaylistId(id);
+              setActiveTab('PlaylistView');
+            }}
+            onCreatePlaylist={() => playlistState.setIsCreateModalOpen(true)}
+            onDeletePlaylist={(id, e) =>
+              playlistState.deletePlaylist(
+                id,
+                activePlaylistId,
+                () => {
+                  setActivePlaylistId(null);
+                  setActiveTab('Discover');
+                },
+                e
+              )
+            }
+            onToggleResume={() => setResumePlayback((v) => !v)}
             onLogout={handleLogout}
-            getPlaylistRealCount={getPlaylistRealCount}
+            getPlaylistRealCount={playlistState.getPlaylistRealCount}
           />
         </aside>
 
@@ -715,8 +656,9 @@ export default function App() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search songs, artists..."
                 className={`w-full pl-9 pr-4 py-2 rounded-full text-sm outline-none ${
-                  darkMode ? 'bg-slate-800/80 text-white border border-slate-700 focus:border-blue-500'
-                            : 'bg-white text-slate-800 border border-slate-300 focus:border-indigo-500'
+                  darkMode
+                    ? 'bg-slate-800/80 text-white border border-slate-700 focus:border-blue-500'
+                    : 'bg-white text-slate-800 border border-slate-300 focus:border-indigo-500'
                 }`}
               />
             </div>
@@ -725,134 +667,105 @@ export default function App() {
           {showDiscover ? (
             <DiscoverGrid darkMode={darkMode} theme={theme} onPlayRandom={playRandomFromLibrary} />
           ) : (
-            <TrackList
-              darkMode={darkMode}
-              theme={theme}
-              activePlaylist={activePlaylist}
-              activeTab={activeTab}
-              activePlaylistId={activePlaylistId}
-              fullFilteredSongs={fullFilteredSongs}
-              visibleSongs={visibleSongs}
-              visibleCount={visibleCount}
-              isLoading={isLoading}
-              reorderMode={reorderMode}
-              canReorder={canReorder}
-              currentTrackId={player.currentTrack?.id ?? null}
-              isPlaying={player.isPlaying}
-              progressPct={progressPct}
-              downloadMetaIds={downloadMetaIds}
-              downloadProgress={downloads.downloadProgress}
-              playlists={playlists}
-              favoriteIds={favoriteIds}
-              openDropdownSongId={openDropdownSongId}
-              downloadsCount={downloads.downloadMeta.length}
-              getCoverUrl={getCover}
-              getPlaylistRealCount={getPlaylistRealCount}
-              onPlay={player.handlePlayTrack}
-              onOpenDropdown={(songId, e) => { e.stopPropagation(); setOpenDropdownSongId(songId); }}
-              onToggleFavorite={toggleFavorite}
-              onDownload={downloads.downloadTrack}
-              onRemoveDownload={downloads.removeDownloaded}
-              onRemoveFromPlaylist={removeFromActivePlaylist}
-              onToggleSongInPlaylist={toggleSongInPlaylist}
-              onMoveTrack={moveTrackInPlaylist}
-              onMoveDownload={downloads.moveDownload}
-              onLoadMore={handleLoadMoreLibrary}
-              onToggleReorder={() => setReorderMode(v => !v)}
-              onCoverError={handleCoverError}
-            />
+            <>
+              {activeTab === 'My Music' && !searchQuery.trim() && (
+                <div className="flex items-center justify-between mb-3 px-1">
+                  <span className={`text-xs font-semibold uppercase tracking-wider ${theme.textMuted}`}>
+                    Daily 10 Picks
+                  </span>
+                  <button
+                    onClick={library.shuffleDailyPicks}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition ${
+                      darkMode
+                        ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+                        : 'bg-white hover:bg-indigo-50 text-indigo-600 border border-indigo-200'
+                    }`}
+                  >
+                    <Shuffle className="w-3.5 h-3.5" />
+                    Shuffle Daily 10
+                  </button>
+                </div>
+              )}
+
+              <TrackList
+                darkMode={darkMode}
+                theme={theme}
+                activePlaylist={activePlaylist}
+                activeTab={activeTab}
+                activePlaylistId={activePlaylistId}
+                fullFilteredSongs={fullFilteredSongs}
+                visibleSongs={visibleSongs}
+                visibleCount={visibleCount}
+                isLoading={library.isLoading}
+                reorderMode={reorderMode}
+                canReorder={canReorder}
+                currentTrackId={player.currentTrack?.id ?? null}
+                isPlaying={player.isPlaying}
+                progressPct={progressPct}
+                downloadMetaIds={downloadMetaIds}
+                downloadProgress={downloads.downloadProgress}
+                playlists={playlistState.playlists}
+                favoriteIds={playlistState.favoriteIds}
+                openDropdownSongId={openDropdownSongId}
+                downloadsCount={downloads.downloadMeta.length}
+                getCoverUrl={getCover}
+                getPlaylistRealCount={playlistState.getPlaylistRealCount}
+                onPlay={player.handlePlayTrack}
+                onOpenDropdown={(songId, e) => {
+                  e.stopPropagation();
+                  setOpenDropdownSongId(songId);
+                }}
+                onToggleFavorite={playlistState.toggleFavorite}
+                onDownload={downloads.downloadTrack}
+                onRemoveDownload={downloads.removeDownloaded}
+                onRemoveFromPlaylist={(songId, e) =>
+                  playlistState.removeFromActivePlaylist(
+                    activePlaylistId,
+                    songId,
+                    () => setOpenDropdownSongId(null),
+                    e
+                  )
+                }
+                onToggleSongInPlaylist={playlistState.toggleSongInPlaylist}
+                onMoveTrack={playlistState.moveTrackInPlaylist}
+                onMoveDownload={downloads.moveDownload}
+                onLoadMore={library.handleLoadMoreLibrary}
+                onToggleReorder={() => setReorderMode((v) => !v)}
+                onCoverError={handleCoverError}
+              />
+            </>
           )}
         </main>
       </div>
 
-      <nav
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-20 border-t backdrop-blur-md ${theme.playerBar}`}
-        style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
-      >
-        <div className="flex items-center justify-around py-2">
-          <button
-            onClick={() => { setActiveTab('Discover'); setActivePlaylistId(null); }}
-            className={`flex flex-col items-center gap-1 text-[10px] font-medium px-3 py-1 transition-colors ${
-              activeTab === 'Discover' ? theme.accentText : 'text-slate-400'
-            }`}
-          >
-            <Disc className="w-5 h-5" />Discover
-          </button>
-          <button
-            onClick={() => { setActiveTab('My Music'); setActivePlaylistId(null); }}
-            className={`flex flex-col items-center gap-1 text-[10px] font-medium px-3 py-1 transition-colors ${
-              activeTab === 'My Music' ? theme.accentText : 'text-slate-400'
-            }`}
-          >
-            <Music className="w-5 h-5" />Library
-          </button>
-          <button
-            onClick={() => { setActiveTab('Favourites'); setActivePlaylistId(null); }}
-            className={`flex flex-col items-center gap-1 text-[10px] font-medium px-3 py-1 transition-colors ${
-              activeTab === 'Favourites' ? theme.accentText : 'text-slate-400'
-            }`}
-          >
-            <Heart className="w-5 h-5" />Favourites
-          </button>
-          <button
-            onClick={() => { setActiveTab('Downloads'); setActivePlaylistId(null); }}
-            className={`flex flex-col items-center gap-1 text-[10px] font-medium px-3 py-1 relative transition-colors ${
-              activeTab === 'Downloads' ? theme.accentText : 'text-slate-400'
-            }`}
-          >
-            <HardDriveDownload className="w-5 h-5" />Downloads
-            {downloads.downloadMeta.length > 0 && (
-              <span className="absolute top-0 right-1 w-4 h-4 rounded-full bg-indigo-500 text-white text-[9px] flex items-center justify-center font-bold">
-                {downloads.downloadMeta.length}
-              </span>
-            )}
-          </button>
-        </div>
-      </nav>
+      <MobileBottomNav
+        activeTab={activeTab}
+        activePlaylistId={activePlaylistId}
+        accentText={theme.accentText}
+        playerBarClass={theme.playerBar}
+        downloadsCount={downloads.downloadMeta.length}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          setActivePlaylistId(null);
+        }}
+      />
 
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-[fadeIn_0.2s_ease-out]">
-          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setIsCreateModalOpen(false)} />
-          <div className={`relative w-full max-w-sm p-6 rounded-2xl shadow-2xl border ${theme.surface} ${theme.border}`}>
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-lg">Create Playlist</h3>
-              <button onClick={() => setIsCreateModalOpen(false)} className={`p-1 rounded-md ${theme.textMuted} hover:text-rose-500`}>
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <input
-              type="text"
-              value={newPlaylistName}
-              onChange={(e) => setNewPlaylistName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && createPlaylist()}
-              placeholder="Playlist name"
-              className={`w-full px-4 py-2.5 rounded-xl text-sm outline-none mb-6 border ${
-                darkMode ? 'bg-slate-800 border-slate-700 text-white focus:border-blue-500'
-                          : 'bg-slate-50 border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
-              }`}
-              autoFocus
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setIsCreateModalOpen(false)}
-                className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${
-                  darkMode ? 'hover:bg-slate-800 text-slate-300' : 'hover:bg-slate-100 text-slate-700'
-                }`}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={createPlaylist}
-                className={`px-4 py-2 rounded-xl text-sm font-semibold text-white transition ${
-                  darkMode ? 'bg-blue-600 hover:bg-blue-700'
-                            : 'bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700'
-                }`}
-              >
-                Create
-              </button>
-            </div>
-          </div>
-        </div>
+      {playlistState.isCreateModalOpen && (
+        <CreatePlaylistModal
+          darkMode={darkMode}
+          surfaceClass={theme.surface}
+          borderClass={theme.border}
+          textMutedClass={theme.textMuted}
+          name={playlistState.newPlaylistName}
+          onChangeName={playlistState.setNewPlaylistName}
+          onClose={() => playlistState.setIsCreateModalOpen(false)}
+          onCreate={() =>
+            playlistState.createPlaylist((id) => {
+              setActivePlaylistId(id);
+              setActiveTab('PlaylistView');
+            })
+          }
+        />
       )}
 
       {player.currentTrack && (
@@ -894,7 +807,7 @@ export default function App() {
           duration={player.duration}
           isShuffle={player.isShuffle}
           isRepeat={player.isRepeat}
-          isCurrentFav={favoriteIds.has(player.currentTrack.id)}
+          isCurrentFav={playlistState.favoriteIds.has(player.currentTrack.id)}
           isCurrentDownloaded={downloads.isDownloaded(player.currentTrack.id)}
           downloadProg={downloads.downloadProgress[player.currentTrack.id]}
           coverUrl={getCover(player.currentTrack)}
@@ -902,7 +815,7 @@ export default function App() {
           currentTrackIndex={player.currentTrackIndex}
           isOpen={isMobilePlayerOpen}
           isMenuOpen={isMobilePlayerMenuOpen}
-          playlists={playlists}
+          playlists={playlistState.playlists}
           getCoverUrl={getCover}
           onClose={() => setIsMobilePlayerOpen(false)}
           onOpenMenu={() => setIsMobilePlayerMenuOpen(true)}
@@ -913,7 +826,7 @@ export default function App() {
           onToggleShuffle={() => player.setIsShuffle(!player.isShuffle)}
           onToggleRepeat={() => player.setIsRepeat(!player.isRepeat)}
           onSeek={player.handleSeek}
-          onToggleFavorite={(e) => toggleFavorite(player.currentTrack!.id, e)}
+          onToggleFavorite={(e) => playlistState.toggleFavorite(player.currentTrack!.id, e)}
           onPlayTrack={player.handlePlayTrack}
           onOpenAddToPlaylist={() => {
             setIsMobilePlayerMenuOpen(false);
