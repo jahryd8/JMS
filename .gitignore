@@ -1,3 +1,8 @@
 node_modules
-server/.env
+dist
+client/dist
+*.local
 .env
+.env.*
+!.env.example
+server/.env
