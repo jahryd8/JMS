@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { API_BASE, ITEMS_PER_BATCH } from '../constants';
 import type { Song } from '../types';
 
@@ -28,6 +28,19 @@ export function useLibrary({
     () => new Date().toISOString().slice(0, 10)
   );
 
+  // Keep latest callbacks/flags in refs so fetchLibrary doesn't recreate on every render
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  const hasRestoredRef = useRef(hasRestoredLastTrack);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    onUnauthorizedRef.current = onUnauthorized;
+  }, [onUnauthorized]);
+
+  useEffect(() => {
+    hasRestoredRef.current = hasRestoredLastTrack;
+  }, [hasRestoredLastTrack]);
+
   const fetchLibrary = useCallback(
     async (page = 1, append = false) => {
       if (!authToken) return;
@@ -35,6 +48,9 @@ export function useLibrary({
         setIsLoading(false);
         return;
       }
+      if (inFlightRef.current) return;
+
+      inFlightRef.current = true;
       if (!append) setIsLoading(true);
 
       const tryFetch = async (): Promise<Response | null> => {
@@ -67,7 +83,7 @@ export function useLibrary({
             });
           } else {
             setAllSongs(incomingSongs);
-            if (!hasRestoredLastTrack) setPlaybackQueue(incomingSongs);
+            if (!hasRestoredRef.current) setPlaybackQueue(incomingSongs);
           }
 
           setLibraryPage(page);
@@ -77,17 +93,18 @@ export function useLibrary({
               : incomingSongs.length === ITEMS_PER_BATCH
           );
         } else if (response.status === 401 || response.status === 403) {
-          onUnauthorized();
+          onUnauthorizedRef.current();
         }
       } finally {
+        inFlightRef.current = false;
         setIsLoading(false);
       }
     },
-    [authToken, hasRestoredLastTrack, onUnauthorized, setAllSongs, setPlaybackQueue]
+    [authToken, setAllSongs, setPlaybackQueue]
   );
 
   const handleLoadMoreLibrary = useCallback(() => {
-    if (isLoading || !hasMoreSongs) return;
+    if (isLoading || !hasMoreSongs || inFlightRef.current) return;
     setVisibleCount((prev) => prev + ITEMS_PER_BATCH);
     void fetchLibrary(libraryPage + 1, true);
   }, [fetchLibrary, hasMoreSongs, isLoading, libraryPage, setVisibleCount]);
@@ -115,7 +132,7 @@ export function useLibrary({
           const data = await res.json();
           setSearchResults(data.songs || []);
         } else if (res.status === 401 || res.status === 403) {
-          onUnauthorized();
+          onUnauthorizedRef.current();
         }
       } catch {
         setSearchResults(null);
@@ -123,7 +140,7 @@ export function useLibrary({
         setIsSearching(false);
       }
     },
-    [authToken, onUnauthorized]
+    [authToken]
   );
 
   const shuffleDailyPicks = useCallback(() => {
