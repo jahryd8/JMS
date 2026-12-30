@@ -203,34 +203,60 @@ export default function App() {
     localStorage.removeItem('jms_user');
   };
 
-  // Library
-    const fetchLibrary = async () => {
+// Library (paginated initial fetch + optional load-more)
+  const [hasMoreSongs, setHasMoreSongs] = useState(true);
+  const [libraryPage, setLibraryPage] = useState(1);
+
+  const fetchLibrary = async (page = 1, append = false) => {
     if (!authToken) return;
     if (!navigator.onLine) {
       console.log('[Library] Offline — skipping fetch');
       setIsLoading(false);
       return;
     }
-    setIsLoading(true);
+    if (!append) setIsLoading(true);
+
     const tryFetch = async (): Promise<Response | null> => {
       try {
-        return await fetch(`${API_BASE}/api/library/songs?page=1&limit=1000`, {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-      } catch { return null; }
+        return await fetch(
+          `${API_BASE}/api/library/songs?page=${page}&limit=${ITEMS_PER_BATCH}`,
+          { headers: { Authorization: `Bearer ${authToken}` } }
+        );
+      } catch {
+        return null;
+      }
     };
+
     try {
       let response = await tryFetch();
       if (!response) {
-        await new Promise(r => setTimeout(r, 5000));
+        await new Promise((r) => setTimeout(r, 5000));
         response = await tryFetch();
       }
       if (!response) return;
+
       if (response.ok) {
         const data = await response.json();
         const incomingSongs: Song[] = data.songs || [];
-        player.setAllSongs(incomingSongs);
-        if (!hasRestoredLastTrack) player.setPlaybackQueue(incomingSongs);
+
+        if (append) {
+          player.setAllSongs((prev) => {
+            const seen = new Set(prev.map((s) => s.id));
+            return [...prev, ...incomingSongs.filter((s) => !seen.has(s.id))];
+          });
+        } else {
+          player.setAllSongs(incomingSongs);
+          if (!hasRestoredLastTrack) player.setPlaybackQueue(incomingSongs);
+        }
+
+        setLibraryPage(page);
+        // Stop requesting more pages if backend returns fewer than a full batch
+        // (or use data.hasMore / data.total if your API provides it)
+        setHasMoreSongs(
+          typeof data.hasMore === 'boolean'
+            ? data.hasMore
+            : incomingSongs.length === ITEMS_PER_BATCH
+        );
       } else if (response.status === 401 || response.status === 403) {
         handleLogout();
       }
@@ -239,31 +265,54 @@ export default function App() {
     }
   };
 
+  const handleLoadMoreLibrary = () => {
+    if (isLoading || !hasMoreSongs) return;
+    setVisibleCount((prev) => prev + ITEMS_PER_BATCH);
+    void fetchLibrary(libraryPage + 1, true);
+  };
+
   useEffect(() => {
-    if (authToken) fetchLibrary();
+    if (authToken) {
+      setLibraryPage(1);
+      setHasMoreSongs(true);
+      void fetchLibrary(1, false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authToken]);
 
-  // Restore last-played
+  // Restore last-played (unchanged logic; note that if snap.trackId isn't in
+  // page 1 yet, you can either let it fall back or fetch that single song by ID)
   useEffect(() => {
     if (hasRestoredLastTrack) return;
     if (player.allSongs.length === 0) return;
     const raw = localStorage.getItem(LAST_PLAYED_KEY);
-    if (!raw) { setHasRestoredLastTrack(true); return; }
+    if (!raw) {
+      setHasRestoredLastTrack(true);
+      return;
+    }
     try {
-      const snap = JSON.parse(raw) as { v?: number; trackId: string; time: number; queue: string[]; index: number };
+      const snap = JSON.parse(raw) as {
+        v?: number;
+        trackId: string;
+        time: number;
+        queue: string[];
+        index: number;
+      };
       if (snap.v !== LAST_PLAYED_VERSION) {
         localStorage.removeItem(LAST_PLAYED_KEY);
         setHasRestoredLastTrack(true);
         return;
       }
-      const track = player.allSongs.find(s => s.id === snap.trackId);
-      if (!track) { setHasRestoredLastTrack(true); return; }
+      const track = player.allSongs.find((s) => s.id === snap.trackId);
+      if (!track) {
+        setHasRestoredLastTrack(true);
+        return;
+      }
       const rebuiltQueue = (snap.queue || [])
-        .map(id => player.allSongs.find(s => s.id === id))
+        .map((id) => player.allSongs.find((s) => s.id === id))
         .filter((s): s is Song => !!s);
       const finalQueue = rebuiltQueue.length > 0 ? rebuiltQueue : [track];
-      const finalIndex = Math.max(0, finalQueue.findIndex(s => s.id === track.id));
+      const finalIndex = Math.max(0, finalQueue.findIndex((s) => s.id === track.id));
       player.setPlaybackQueue(finalQueue);
       player.setCurrentTrackIndex(finalIndex);
       const shouldResume = localStorage.getItem(RESUME_PLAYBACK_KEY) === 'true';
@@ -274,7 +323,9 @@ export default function App() {
         player.setCurrentTime(0);
         player.setPendingSeekTime(0);
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     setHasRestoredLastTrack(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.allSongs.length, hasRestoredLastTrack]);
@@ -530,7 +581,7 @@ export default function App() {
 
       <audio
         ref={player.audioRef}
-        preload="auto"
+        preload="metadata"
         playsInline
         onTimeUpdate={player.handleTimeUpdate}
         onEnded={player.handleNext}
@@ -642,7 +693,7 @@ export default function App() {
             activeTab={activeTab}
             activePlaylistId={activePlaylistId}
             playlists={playlists}
-                        downloadsCount={downloads.downloadMeta.length}
+            downloadsCount={downloads.downloadMeta.length}
             resumePlayback={resumePlayback}
             onSelectTab={(tab) => { setActiveTab(tab); setActivePlaylistId(null); }}
             onSelectPlaylist={(id) => { setActivePlaylistId(id); setActiveTab('PlaylistView'); }}
@@ -706,7 +757,7 @@ export default function App() {
               onToggleSongInPlaylist={toggleSongInPlaylist}
               onMoveTrack={moveTrackInPlaylist}
               onMoveDownload={downloads.moveDownload}
-              onLoadMore={() => setVisibleCount(prev => prev + ITEMS_PER_BATCH)}
+              onLoadMore={handleLoadMoreLibrary}
               onToggleReorder={() => setReorderMode(v => !v)}
               onCoverError={handleCoverError}
             />

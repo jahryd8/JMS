@@ -95,7 +95,10 @@ export default function TrackRow({
 
         <div className="relative shrink-0">
           <img
-            src={coverUrl} alt={song.title}
+            src={coverUrl}
+            alt={song.title}
+            loading="lazy"
+            decoding="async"
             onError={onCoverError}
             className="w-10 h-10 sm:w-12 sm:h-12 rounded-lg object-cover bg-slate-800 shadow-sm"
           />

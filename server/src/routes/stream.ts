@@ -1,12 +1,49 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const router = Router();
 const prisma = new PrismaClient();
-const R2_PUBLIC_URL = process.env.R2_PUBLIC_URL || '';
+
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || '';
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || '';
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || '';
+const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME || '';
+
+const hasR2Signing = Boolean(
+  R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET_NAME
+);
+
+const r2Client = hasR2Signing
+  ? new S3Client({
+      region: 'auto',
+      endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+      credentials: {
+        accessKeyId: R2_ACCESS_KEY_ID,
+        secretAccessKey: R2_SECRET_ACCESS_KEY,
+      },
+    })
+  : null;
+
+async function getR2Url(key: string, expiresInSeconds = 900): Promise<string | null> {
+  const cleanKey = key.replace(/^\/+/, '');
+  if (r2Client) {
+    const cmd = new GetObjectCommand({
+      Bucket: R2_BUCKET_NAME,
+      Key: cleanKey,
+    });
+    return getSignedUrl(r2Client, cmd, { expiresIn: expiresInSeconds });
+  }
+  if (R2_PUBLIC_URL) {
+    return `${R2_PUBLIC_URL}/${cleanKey}`;
+  }
+  return null;
+}
 
 // ============================================================
-// GET /api/stream/cover/:songId — proxy cover art
+// GET /api/stream/cover/:songId — redirect to R2 / CDN cover art
 // MUST be registered BEFORE /:songId so Express matches it first
 // ============================================================
 router.get('/cover/:songId', async (req: Request, res: Response) => {
@@ -19,38 +56,22 @@ router.get('/cover/:songId', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Cover not found' });
     }
 
-    const r2Url = `${R2_PUBLIC_URL}/${song.coverKey}`;
-    const upstream = await fetch(r2Url);
-    if (!upstream.ok) return res.status(upstream.status).end();
-
-    // Normalize content type — some MP3s embed art as BMP/WEBP which
-    // some browsers reject. Fall back to image/jpeg if not a safe image type.
-    const rawType = upstream.headers.get('content-type') || 'image/jpeg';
-    const safeType = /^image\/(jpeg|jpg|png|webp|gif)/i.test(rawType)
-      ? rawType
-      : 'image/jpeg';
-
-    res.setHeader('Content-Type', safeType);
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-
-    if (!upstream.body) return res.end();
-    const reader = upstream.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) res.write(Buffer.from(value));
+    const targetUrl = await getR2Url(song.coverKey, 3600);
+    if (!targetUrl) {
+      return res.status(500).json({ error: 'R2 storage not configured' });
     }
-    res.end();
+
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    return res.redirect(302, targetUrl);
   } catch (error) {
-    console.error('[Stream] Cover proxy error:', error);
-    if (!res.headersSent) res.status(500).json({ error: 'Cover stream failed' });
-    else res.end();
+    console.error('[Stream] Cover redirect error:', error);
+    if (!res.headersSent) return res.status(500).json({ error: 'Cover stream failed' });
+    return res.end();
   }
 });
 
 // ============================================================
-// GET /api/stream/:songId — proxy the R2 audio file
+// GET /api/stream/:songId — redirect to signed R2 audio URL
 // Registered AFTER /cover/:songId
 // ============================================================
 router.get('/:songId', async (req: Request, res: Response) => {
@@ -62,57 +83,19 @@ router.get('/:songId', async (req: Request, res: Response) => {
     const song = await prisma.song.findUnique({ where: { id: songId } });
     if (!song) return res.status(404).json({ error: 'Song not found' });
 
-    const r2Url = `${R2_PUBLIC_URL}/${song.fileKey}`;
-
-    const upstreamHeaders: Record<string, string> = {};
-    if (req.headers.range) {
-      upstreamHeaders['Range'] = req.headers.range;
+    const targetUrl = await getR2Url(song.fileKey, 900);
+    if (!targetUrl) {
+      return res.status(500).json({ error: 'R2 storage not configured' });
     }
 
-    const upstream = await fetch(r2Url, { headers: upstreamHeaders });
-
-    if (!upstream.ok && upstream.status !== 206) {
-      console.error('[Stream] Upstream returned', upstream.status, 'for', r2Url);
-      return res.status(upstream.status).json({ error: 'Upstream fetch failed' });
-    }
-
-    res.status(upstream.status);
-    const forward = [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
-      'etag',
-      'last-modified',
-      'cache-control',
-    ];
-    for (const h of forward) {
-      const v = upstream.headers.get(h);
-      if (v) res.setHeader(h, v);
-    }
-    if (!upstream.headers.get('content-type')) {
-      res.setHeader('Content-Type', 'audio/mpeg');
-    }
-    if (!upstream.headers.get('accept-ranges')) {
-      res.setHeader('Accept-Ranges', 'bytes');
-    }
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-
-    if (!upstream.body) return res.end();
-    const reader = upstream.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) res.write(Buffer.from(value));
-    }
-    res.end();
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.redirect(302, targetUrl);
   } catch (error) {
-    console.error('[Stream] Audio proxy error:', error);
+    console.error('[Stream] Audio redirect error:', error);
     if (!res.headersSent) {
-      res.status(500).json({ error: 'Stream failed' });
-    } else {
-      res.end();
+      return res.status(500).json({ error: 'Stream failed' });
     }
+    return res.end();
   }
 });
 
