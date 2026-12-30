@@ -4,6 +4,8 @@ import { PrismaClient } from '@prisma/client';
 const router = Router();
 const prisma = new PrismaClient();
 
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+
 // GET /api/library/songs?page=1&limit=20&search=...
 router.get('/songs', async (req: Request, res: Response) => {
   try {
@@ -32,18 +34,25 @@ router.get('/songs', async (req: Request, res: Response) => {
       }),
     ]);
 
-    const formattedSongs = songs.map((song, idx) => ({
+    const formattedSongs = songs.map((song, idx) => {
+      const cleanCoverKey = song.coverKey?.replace(/^\/+/, '');
+       const coverPath = cleanCoverKey
+        ? R2_PUBLIC_URL
+          ? `${R2_PUBLIC_URL}/${cleanCoverKey}`
+          : `/api/stream/cover/${song.id}`
+        : undefined;
+  
+    return {
       id: song.id,
       index: (page - 1) * limit + idx,
       title: song.title,
       artist: song.artist,
       album: song.album || 'Unknown Album',
       duration: song.duration || 0,
-      // Cover served through the stream route (protected)
-      coverPath: song.coverKey ? `/api/stream/cover/${song.id}` : undefined,
-      // Audio served through the stream route so auth works
+      coverPath,
       audioUrl: `/api/stream/${song.id}`,
-    }));
+    };
+   });
 
     res.json({
       page,
